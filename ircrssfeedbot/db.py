@@ -1,7 +1,7 @@
 """Database interface."""
 import logging
 import threading
-from typing import List, Set
+from typing import List, Optional, Set
 
 import peewee
 from peewee import chunked
@@ -31,6 +31,12 @@ class Post(peewee.Model):
         )  # True means unique.
 
 
+class PendingMirror(Post):
+    """A primary post whose mirror message still needs to be sent."""
+
+    mirror = peewee.BigIntegerField(null=False, verbose_name="signed hash of mirror channel name")
+
+
 class Database:
     """Database interface via an ORM."""
 
@@ -40,7 +46,7 @@ class Database:
         db_path = config.INSTANCE["dir"] / config.DB_FILENAME
         _DATABASE.init(db_path)  # If facing threading issues, consider https://stackoverflow.com/a/39024742/
         self._db = _DATABASE
-        self._db.create_tables([Post])
+        self._db.create_tables([Post, PendingMirror])
         self._write_lock = threading.Lock()  # Unclear if necessary, but used anyway for safety.
         log.info("Initialized database having path %s.", db_path)
 
@@ -94,14 +100,42 @@ class Database:
         log.log(loglevel, "Returning %s unposted URLs from the database for channel %s having feed %s out of %s URLs.", len(unposted_urls), channel, feed, len(urls))
         return unposted_urls
 
-    def insert_posted(self, channel: str, feed: str, urls: List[str]) -> None:
-        """Insert the given URLs for the given channel and feed."""
+    @staticmethod
+    def select_pending_mirrors(channel: str, feed: str, mirror: str, urls: List[str]) -> Set[str]:
+        """Return still-available entries whose mirror messages need to be sent."""
+        hashes2urls = Int8Hash.as_dict(urls)
+        conditions = (
+            PendingMirror.channel == Int8Hash.as_int(channel),
+            PendingMirror.feed == Int8Hash.as_int(feed),
+            PendingMirror.mirror == Int8Hash.as_int(mirror.casefold()),
+        )
+        pending_urls: Set[str] = set()
+        for hashes_batch in chunked(hashes2urls, 100):
+            rows = PendingMirror.select(PendingMirror.url).where(*conditions, PendingMirror.url.in_(hashes_batch)).tuples().iterator()
+            pending_urls.update(hashes2urls[url_hash] for (url_hash,) in rows)
+        return pending_urls
+
+    def insert_posted(self, channel: str, feed: str, urls: List[str], *, pending_mirror: Optional[str] = None) -> None:
+        """Record primary posts and any outstanding mirror messages together."""
         log.debug("Inserting %s URLs into the database for channel %s having feed %s.", len(urls), channel, feed)
         channel_hash, feed_hash, urls_hashes = Int8Hash.as_int(channel), Int8Hash.as_int(feed), Int8Hash.as_list(urls)
         data = ({"channel": channel_hash, "feed": feed_hash, "url": url_hash} for url_hash in urls_hashes)
+        mirror_hash = Int8Hash.as_int(pending_mirror.casefold()) if pending_mirror else None
         with self._write_lock, self._db.atomic():
             for batch in chunked(data, 100):  # Ref: https://www.sqlite.org/limits.html#max_variable_number
                 Post.insert_many(batch).execute()  # pylint: disable=no-value-for-parameter
                 # Note: "sqlite3.IntegrityError: UNIQUE constraint failed" would be indicative of a bug elsewhere.
                 # As such, prepending ".on_conflict_ignore()" before ".execute()" should not be needed.
+                if mirror_hash is not None:
+                    PendingMirror.insert_many({**row, "mirror": mirror_hash} for row in batch).execute()  # pylint: disable=no-value-for-parameter
         log.info("Inserted %s URLs into the database for channel %s having feed %s.", len(urls), channel, feed)
+
+    def complete_mirror(self, channel: str, feed: str, mirror: str, url: str) -> None:
+        """Clear the pending mirror after the message is sent."""
+        with self._write_lock:
+            PendingMirror.delete().where(
+                PendingMirror.channel == Int8Hash.as_int(channel),
+                PendingMirror.feed == Int8Hash.as_int(feed),
+                PendingMirror.mirror == Int8Hash.as_int(mirror.casefold()),
+                PendingMirror.url == Int8Hash.as_int(url),
+            ).execute()

@@ -597,6 +597,8 @@ The workflow runs `python -m ircrssfeedbot --once --config-path /path/to/config.
 
 Each run restores `posts.v2.db` from the latest `irc-rss-feed-bot-history` artifact and saves a new snapshot, including completed posts from a failed or timed-out pass. Runs are serialized and snapshots are retained for 30 days. Keep a copy of the latest snapshot if you plan to pause the workflow for longer.
 
+If a pass stops between the main channel post and its mirror, the next pass retries the mirror for entries still present in the feed.
+
 ## Maintenance
 ### Service
 It is recommended that the supported administrative commands be used together with Docker Compose or a comparable container service manager to shutdown or restart the service.

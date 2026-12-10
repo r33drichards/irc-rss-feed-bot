@@ -204,10 +204,10 @@ class Bot:
             log.debug(f"The minimum required channel idle time for {feed} is {timedelta_desc(min_channel_idle_time)}.")
             exit_code = 0
             try:
-                if not feed.is_postable:
+                if not (self._run_once and feed.pending_mirrors) and not feed.is_postable:
                     feed.mark_posted()  # channel_busy_lock is not acquired here because there are no posts.
                 else:
-                    if self._run_once and feed.reader.mirror and (mirror_channel := instance.get("mirror")):
+                    if self._run_once and (mirror_channel := feed.mirror_channel):
                         self.CHANNEL_JOIN_EVENTS[mirror_channel.casefold()].wait()
                     try:
                         while True:
@@ -236,7 +236,8 @@ class Bot:
                             feed.post(checkpoint=self._run_once)
                             if not self._run_once:
                                 feed.mark_posted()
-                            feed.publish()
+                            if feed.is_postable:
+                                feed.publish()
                     finally:
                         outgoing_msg_lock.release()
             except Exception as exc:  # pylint: disable=broad-except
