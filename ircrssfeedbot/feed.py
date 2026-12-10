@@ -6,6 +6,7 @@ import logging
 import multiprocessing as mp
 import multiprocessing.pool
 import re
+import threading
 import time
 import types
 from functools import cached_property, lru_cache
@@ -60,6 +61,8 @@ def _patterns(channel: str, feed: str, list_type: str) -> Dict[str, List[Pattern
 @dataclasses.dataclass
 class FeedReader:
     """Initialize a feed reader of a given channel and feed."""
+
+    _worker_pool_lock = threading.Lock()
 
     channel: str
     name: str
@@ -365,16 +368,17 @@ class FeedReader:
     def worker_pool(self) -> multiprocessing.pool.Pool:  # Can't use return type "mp.pool.Pool".
         """Return a cached `multiprocessing` worker pool created on demand."""
         # Note: This approach is used instead of a ClassVar because the latter led to errors when spawning worker processes.
-        try:
-            return self._worker_pool  # type: ignore
-        except AttributeError:
-            processes = min(16, mp.cpu_count() * 2)
-            maxtasksperchild = 8
-            log.info(f"Creating the {self.__class__.__name__} worker pool with {processes} processes and {maxtasksperchild} tasks per child.")
-            # pylint: disable=protected-access
-            self.__class__._worker_pool = mp.Pool(processes=processes, maxtasksperchild=maxtasksperchild)  # type: ignore
-            return self.__class__._worker_pool  # type: ignore
-            # pylint: enable=protected-access
+        with self._worker_pool_lock:
+            try:
+                return self._worker_pool  # type: ignore
+            except AttributeError:
+                processes = min(16, mp.cpu_count() * 2)
+                maxtasksperchild = 8
+                log.info(f"Creating the {self.__class__.__name__} worker pool with {processes} processes and {maxtasksperchild} tasks per child.")
+                # pylint: disable=protected-access
+                self.__class__._worker_pool = mp.Pool(processes=processes, maxtasksperchild=maxtasksperchild)  # type: ignore
+                return self.__class__._worker_pool  # type: ignore
+                # pylint: enable=protected-access
 
 
 @dataclasses.dataclass
@@ -404,17 +408,17 @@ class Feed:
         else:
             postable_entries = unposted_entries
 
-        # Shorten URLs
-        if postable_entries and self.reader.config["shorten"]:
-            log.debug(f"Shortening {len(postable_entries)} postable long URLs for {self}.")
-            long_urls = [entry.long_url for entry in postable_entries]
-            short_urls_map = self.reader.url_shortener.shorten_urls(long_urls)
-            for entry in postable_entries:
-                entry.short_url = short_urls_map[entry.long_url]
-            log.debug(f"Shortened {len(postable_entries)} postable long URLs for {self}.")
-
+        self._shorten_entries(postable_entries)
         log.debug(f"Returning {len(postable_entries)} postable entries for {self}.")
         return postable_entries
+
+    def _shorten_entries(self, entries: List[FeedEntry]) -> None:
+        if entries and self.reader.config["shorten"]:
+            log.debug(f"Shortening {len(entries)} postable long URLs for {self}.")
+            short_urls = self.reader.url_shortener.shorten_urls([entry.long_url for entry in entries])
+            for entry in entries:
+                entry.short_url = short_urls[entry.long_url]
+            log.debug(f"Shortened {len(entries)} postable long URLs for {self}.")
 
     @cached_property
     def _unposted_entries(self) -> List[FeedEntry]:
@@ -449,22 +453,55 @@ class Feed:
         """Return whether the feed is postable."""
         return len(self._postable_entries) > 0
 
-    def mark_posted(self) -> None:
+    @cached_property
+    def mirror_channel(self) -> Optional[str]:
+        """Return the mirror channel when mirroring is enabled for this feed."""
+        return config.INSTANCE.get("mirror") if self.reader.mirror else None
+
+    @cached_property
+    def pending_mirrors(self) -> List[FeedEntry]:
+        """Return entries with a mirror message left over from a previous run."""
+        if not self.mirror_channel:
+            return []
+        pending_urls = self.reader.db.select_pending_mirrors(self.channel, self.name, self.mirror_channel, [entry.long_url for entry in self.entries])
+        return [entry for entry in self.entries if entry.long_url in pending_urls]
+
+    def mark_posted(self, *, entries: Optional[List[FeedEntry]] = None, pending_mirror: Optional[str] = None) -> None:
         """Mark unposted entries as posted.
 
         This applies to both unpostable and postable entries.
         """
-        if unposted_entries := self._unposted_entries:  # Note: self.postable_entries is intentionally not used here.
-            self.reader.db.insert_posted(self.channel, self.name, [entry.long_url for entry in unposted_entries])
+        if entries is None:
+            entries = self._unposted_entries
+        if entries:
+            self.reader.db.insert_posted(self.channel, self.name, [entry.long_url for entry in entries], pending_mirror=pending_mirror)
 
-    def post(self) -> None:
+    def _mirror_entry(self, entry: FeedEntry, mirror_channel: str, *, checkpoint: bool) -> None:
+        with Throttle(config.SECONDS_PER_MESSAGE):
+            msg = entry.message(mirror_channel)
+            if checkpoint:
+                self.reader.irc.quote("PRIVMSG", mirror_channel, f":{msg}", force=True)
+                self.reader.db.complete_mirror(self.channel, self.name, mirror_channel, entry.long_url)
+            else:
+                self.reader.irc.msg(mirror_channel, msg)
+            log.debug("Mirrored message to %s: %s", mirror_channel, msg)
+
+    def post(self, *, checkpoint: bool = False) -> None:
         """Post the postable entries and also update the channel topic as relevant."""
         irc = self.reader.irc
         channel = self.channel
-        mirror_channel = config.INSTANCE.get("mirror") if self.reader.mirror else None
+        mirror_channel = self.mirror_channel
         seconds_per_msg = config.SECONDS_PER_MESSAGE
         channel_topics = config.runtime.channel_topics
+        if checkpoint and mirror_channel:
+            self._shorten_entries(self.pending_mirrors)
+            for entry in self.pending_mirrors:
+                self._mirror_entry(entry, mirror_channel, checkpoint=True)
+
         postable_entries = self._postable_entries
+        if checkpoint:
+            # Record any entries skipped by the new-feed limit so that a retry honors that limit.
+            self.mark_posted(entries=self._unposted_entries[len(postable_entries) :])
         log.info(f"Posting {len(postable_entries):,} entries for {self}.")
 
         # Post postable entries
@@ -472,7 +509,12 @@ class Feed:
             # Send message
             with Throttle(seconds_per_msg):
                 msg = entry.message()
-                irc.msg(channel, msg)
+                if checkpoint:
+                    # A failed socket write must surface before recording the entry.
+                    irc.quote("PRIVMSG", channel, f":{msg}", force=True)
+                    self.mark_posted(entries=[entry], pending_mirror=mirror_channel)
+                else:
+                    irc.msg(channel, msg)
                 log.debug("Sent message to %s: %s", channel, msg)
 
             # Update topic if changed
@@ -487,10 +529,7 @@ class Feed:
 
             # Mirror message
             if mirror_channel:
-                with Throttle(seconds_per_msg):
-                    msg = entry.message(mirror_channel)
-                    irc.msg(mirror_channel, msg)
-                    log.debug("Mirrored message to %s: %s", mirror_channel, msg)
+                self._mirror_entry(entry, mirror_channel, checkpoint=checkpoint)
 
         log.info(f"Posted {len(postable_entries):,} entries for {self}.")
 

@@ -24,6 +24,7 @@ More specifically, it posts the titles and shortened URLs of entries.
   * [Commands](#commands)
     + [Administrative](#administrative)
 - [Deployment](#deployment)
+  * [Scheduled GitHub Actions runs](#scheduled-github-actions-runs)
 - [Maintenance](#maintenance)
   * [Service](#service)
   * [Config](#config)
@@ -584,6 +585,19 @@ services:
 
 * From the directory containing `docker-compose.yml`, run `docker-compose up -d irc-rss-feed-bot`.
 Use `docker logs -f irc-rss-feed-bot` to see and follow informational logs.
+
+### Scheduled GitHub Actions runs
+
+The **Post IRC feeds** workflow runs on the repository's default branch every 45 minutes and supports **Run workflow** for a manual pass. GitHub may delay scheduled starts. Enable Actions on the fork and add these repository secrets under **Settings → Secrets and variables → Actions**.
+
+* `IRC_CONFIG_YAML` contains the full `config.yaml` with the IRC server, nick, channels, and feeds.
+* `IRC_PASSWORD` contains the password for the bot's registered IRC nick.
+
+The workflow runs `python -m ircrssfeedbot --once --config-path /path/to/config.yaml` with a five-minute timeout. `--once` reads each feed immediately after joining IRC, posts new entries without waiting for channel inactivity, and disconnects when the pass finishes. The usual IRC message pacing still applies. If you want to start with future entries, set `defaults.new: none` in the bot configuration.
+
+Each run restores `posts.v2.db` from the latest `irc-rss-feed-bot-history` artifact and saves a new snapshot, including completed posts from a failed or timed-out pass. Runs are serialized and snapshots are retained for 30 days. Keep a copy of the latest snapshot if you plan to pause the workflow for longer.
+
+If a pass stops between the main channel post and its mirror, the next pass retries the mirror for entries still present in the feed.
 
 ## Maintenance
 ### Service

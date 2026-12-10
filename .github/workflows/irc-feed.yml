@@ -1,0 +1,96 @@
+name: Post IRC feeds
+
+on:
+  schedule:
+    # Starts at 00:07, 00:52, 01:37, 02:22 UTC and repeats every three hours.
+    - cron: '7,52 0-23/3 * * *'
+    - cron: '37 1-23/3 * * *'
+    - cron: '22 2-23/3 * * *'
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: irc-rss-feed-bot
+  cancel-in-progress: false
+
+jobs:
+  post:
+    if: github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      HISTORY_ARTIFACT: irc-rss-feed-bot-history
+    steps:
+      - name: Write bot configuration
+        env:
+          IRC_BOT_DIR: ${{ runner.temp }}/irc-rss-feed-bot
+          IRC_CONFIG_YAML: ${{ secrets.IRC_CONFIG_YAML }}
+          IRC_PASSWORD: ${{ secrets.IRC_PASSWORD }}
+        run: |
+          if [[ -z "$IRC_CONFIG_YAML" || -z "$IRC_PASSWORD" ]]; then
+            echo '::error::Add the IRC_CONFIG_YAML and IRC_PASSWORD Actions secrets before running the bot.'
+            exit 1
+          fi
+          umask 077
+          mkdir -p "$IRC_BOT_DIR"
+          printf '%s\n' "$IRC_CONFIG_YAML" > "$IRC_BOT_DIR/config.yaml"
+          printf 'IRC_BOT_DIR=%s\n' "$IRC_BOT_DIR" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+
+      - name: Install Python dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Restore SQLite post history
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          artifact_id=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/artifacts" \
+            -f name="$HISTORY_ARTIFACT" -F per_page=1 \
+            --jq '.artifacts[0] | select(.expired == false) | .id')
+          if [[ -n "$artifact_id" ]]; then
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact_id/zip" > "$IRC_BOT_DIR/history.zip"
+            unzip -p "$IRC_BOT_DIR/history.zip" posts.v2.db > "$IRC_BOT_DIR/posts.v2.db"
+          fi
+
+      - name: Post new entries and save a SQLite snapshot
+        id: post
+        env:
+          IRC_PASSWORD: ${{ secrets.IRC_PASSWORD }}
+        run: |
+          result=0
+          timeout --kill-after=10s 5m python -m ircrssfeedbot --once --config-path "$IRC_BOT_DIR/config.yaml" || result=$?
+          if [[ -s "$IRC_BOT_DIR/posts.v2.db" ]]; then
+            mkdir -p "$IRC_BOT_DIR/snapshot"
+            python - "$IRC_BOT_DIR" <<'PY'
+          import sqlite3
+          import sys
+          from pathlib import Path
+
+          directory = Path(sys.argv[1])
+          with sqlite3.connect(directory / "posts.v2.db") as source:
+              with sqlite3.connect(directory / "snapshot" / "posts.v2.db") as snapshot:
+                  source.backup(snapshot)
+          PY
+            echo 'snapshot_ready=true' >> "$GITHUB_OUTPUT"
+          fi
+          exit "$result"
+
+      - name: Preserve SQLite post history
+        if: ${{ !cancelled() && steps.post.outputs.snapshot_ready == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.HISTORY_ARTIFACT }}
+          path: ${{ env.IRC_BOT_DIR }}/snapshot/posts.v2.db
+          if-no-files-found: error
+          retention-days: 30
+          overwrite: true
