@@ -6,6 +6,7 @@ import logging
 import multiprocessing as mp
 import multiprocessing.pool
 import re
+import threading
 import time
 import types
 from functools import cached_property, lru_cache
@@ -60,6 +61,8 @@ def _patterns(channel: str, feed: str, list_type: str) -> Dict[str, List[Pattern
 @dataclasses.dataclass
 class FeedReader:
     """Initialize a feed reader of a given channel and feed."""
+
+    _worker_pool_lock = threading.Lock()
 
     channel: str
     name: str
@@ -365,16 +368,17 @@ class FeedReader:
     def worker_pool(self) -> multiprocessing.pool.Pool:  # Can't use return type "mp.pool.Pool".
         """Return a cached `multiprocessing` worker pool created on demand."""
         # Note: This approach is used instead of a ClassVar because the latter led to errors when spawning worker processes.
-        try:
-            return self._worker_pool  # type: ignore
-        except AttributeError:
-            processes = min(16, mp.cpu_count() * 2)
-            maxtasksperchild = 8
-            log.info(f"Creating the {self.__class__.__name__} worker pool with {processes} processes and {maxtasksperchild} tasks per child.")
-            # pylint: disable=protected-access
-            self.__class__._worker_pool = mp.Pool(processes=processes, maxtasksperchild=maxtasksperchild)  # type: ignore
-            return self.__class__._worker_pool  # type: ignore
-            # pylint: enable=protected-access
+        with self._worker_pool_lock:
+            try:
+                return self._worker_pool  # type: ignore
+            except AttributeError:
+                processes = min(16, mp.cpu_count() * 2)
+                maxtasksperchild = 8
+                log.info(f"Creating the {self.__class__.__name__} worker pool with {processes} processes and {maxtasksperchild} tasks per child.")
+                # pylint: disable=protected-access
+                self.__class__._worker_pool = mp.Pool(processes=processes, maxtasksperchild=maxtasksperchild)  # type: ignore
+                return self.__class__._worker_pool  # type: ignore
+                # pylint: enable=protected-access
 
 
 @dataclasses.dataclass
@@ -449,15 +453,17 @@ class Feed:
         """Return whether the feed is postable."""
         return len(self._postable_entries) > 0
 
-    def mark_posted(self) -> None:
+    def mark_posted(self, *, entries: Optional[List[FeedEntry]] = None) -> None:
         """Mark unposted entries as posted.
 
         This applies to both unpostable and postable entries.
         """
-        if unposted_entries := self._unposted_entries:  # Note: self.postable_entries is intentionally not used here.
-            self.reader.db.insert_posted(self.channel, self.name, [entry.long_url for entry in unposted_entries])
+        if entries is None:
+            entries = self._unposted_entries
+        if entries:
+            self.reader.db.insert_posted(self.channel, self.name, [entry.long_url for entry in entries])
 
-    def post(self) -> None:
+    def post(self, *, checkpoint: bool = False) -> None:
         """Post the postable entries and also update the channel topic as relevant."""
         irc = self.reader.irc
         channel = self.channel
@@ -465,6 +471,9 @@ class Feed:
         seconds_per_msg = config.SECONDS_PER_MESSAGE
         channel_topics = config.runtime.channel_topics
         postable_entries = self._postable_entries
+        if checkpoint:
+            # Record any entries skipped by the new-feed limit so that a retry honors that limit.
+            self.mark_posted(entries=self._unposted_entries[len(postable_entries) :])
         log.info(f"Posting {len(postable_entries):,} entries for {self}.")
 
         # Post postable entries
@@ -472,7 +481,12 @@ class Feed:
             # Send message
             with Throttle(seconds_per_msg):
                 msg = entry.message()
-                irc.msg(channel, msg)
+                if checkpoint:
+                    # A failed socket write must surface before recording the entry.
+                    irc.quote("PRIVMSG", channel, f":{msg}", force=True)
+                    self.mark_posted(entries=[entry])
+                else:
+                    irc.msg(channel, msg)
                 log.debug("Sent message to %s: %s", channel, msg)
 
             # Update topic if changed

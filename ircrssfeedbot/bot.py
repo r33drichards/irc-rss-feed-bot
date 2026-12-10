@@ -38,10 +38,13 @@ class Bot:
     # SEARCH_QUEUE: queue.SimpleQueue = queue.SimpleQueue()
     FEED_GROUP_BARRIERS: Dict[str, threading.Barrier] = {}
 
-    def __init__(self) -> None:
+    def __init__(self, *, run_once: bool = False) -> None:
         log.info(f"Initializing bot as: {subprocess.check_output('id', text=True).rstrip()}")  # pylint: disable=unexpected-keyword-arg
         instance = config.INSTANCE
         self._active = True
+        self._run_once = run_once
+        if self._run_once:
+            self._pass_results: queue.SimpleQueue[int] = queue.SimpleQueue()
         self._outgoing_msg_lock = threading.Lock()  # Used for rate limiting across multiple channels.
         self._db = Database()
         self._url_shortener = dagdshort.Shortener(
@@ -60,7 +63,8 @@ class Bot:
             nick=instance["nick"],
             channels=instance["feeds"],
             ssl=True,
-            debug=log.info if (instance.get("log") or {}).get("irc") else False,
+            auto_connect=False,
+            debug=log.info if not run_once and (instance.get("log") or {}).get("irc") else False,
             ns_identity=(instance["nick"], os.environ["IRC_PASSWORD"]),
             connect_modes=instance.get("mode"),
             quit_message="",
@@ -69,8 +73,11 @@ class Bot:
         )
         log.info("Initialized IRC client.")
         self._setup_alerter()
-        self._setup_channels()
+        workers = self._setup_channels()
         self._log_config()
+        self._irc.connect()
+        for worker in workers:
+            worker.start()
         # threading.Thread(target=self._search, name="Searcher").start()
         self._exit_when_signaled()  # Blocks.
 
@@ -163,6 +170,8 @@ class Bot:
         # Exit
         log.info(f"Gracefully exiting with code {code}.")
         self._irc.disconnect(auto_reconnect=False)
+        if self._run_once:
+            raise SystemExit(code)
         # Note: sys.exit doesn't exit the application as it doesn't exit all threads.
         os._exit(code)  # pylint: disable=protected-access
 
@@ -185,24 +194,27 @@ class Bot:
         channel_busy_lock = self.CHANNEL_BUSY_LOCKS[channel]
         channel_queue = self.CHANNEL_QUEUES[channel]
         irc = self._irc
-        self.CHANNEL_JOIN_EVENTS[channel].wait()
-        self.CHANNEL_JOIN_EVENTS[instance["alerts_channel"]].wait()
+        self.CHANNEL_JOIN_EVENTS[channel.casefold()].wait()
+        self.CHANNEL_JOIN_EVENTS[instance["alerts_channel"].casefold()].wait()
         log.info(f"Channel messenger for {channel} has started.")
         while self._active:  # pylint: disable=too-many-nested-blocks
             feed = channel_queue.get()
             log.debug(f"Dequeued {feed}.")
-            min_channel_idle_time = feed.reader.min_channel_idle_time
+            min_channel_idle_time = 0 if self._run_once else feed.reader.min_channel_idle_time
             log.debug(f"The minimum required channel idle time for {feed} is {timedelta_desc(min_channel_idle_time)}.")
+            exit_code = 0
             try:
                 if not feed.is_postable:
                     feed.mark_posted()  # channel_busy_lock is not acquired here because there are no posts.
                 else:
+                    if self._run_once and feed.reader.mirror and (mirror_channel := instance.get("mirror")):
+                        self.CHANNEL_JOIN_EVENTS[mirror_channel.casefold()].wait()
                     try:
                         while True:
                             if not outgoing_msg_lock.acquire(blocking=False):
                                 log.info(f"Waiting to acquire outgoing message lock to post {feed}.")
                                 outgoing_msg_lock.acquire()
-                            last_incoming_msg_time = Bot.CHANNEL_LAST_INCOMING_MSG_TIMES[channel]
+                            last_incoming_msg_time = Bot.CHANNEL_LAST_INCOMING_MSG_TIMES[channel.casefold()]
                             time_elapsed_since_last_ic_msg = time.monotonic() - last_incoming_msg_time
                             sleep_time = max(0, min_channel_idle_time - time_elapsed_since_last_ic_msg)
                             if sleep_time == 0:
@@ -221,15 +233,20 @@ class Bot:
                             log.info(f"IRC client is connected after waiting {timedelta_desc(disconnection_time)}.")
 
                         with channel_busy_lock:
-                            feed.post()
-                            feed.mark_posted()
+                            feed.post(checkpoint=self._run_once)
+                            if not self._run_once:
+                                feed.mark_posted()
                             feed.publish()
                     finally:
                         outgoing_msg_lock.release()
             except Exception as exc:  # pylint: disable=broad-except
+                exit_code = 1
                 msg = f"Error processing {feed}: {exc}"
                 alerter(msg)
-            channel_queue.task_done()
+            finally:
+                channel_queue.task_done()
+                if self._run_once:
+                    self._pass_results.put(exit_code)
         log.debug(f"Channel messenger for {channel} has stopped.")
 
     def _read_feed(self, channel: str, feed_name: str) -> None:  # pylint: disable=too-many-locals,too-many-statements
@@ -246,45 +263,43 @@ class Bot:
         num_consecutive_failures = 0
         last_failure_alert_time = float("-inf")
 
-        feed_reader = FeedReader(
-            channel=channel,
-            name=feed_name,
-            irc=self._irc,
-            db=self._db,
-            url_reader=URLReader(max_cache_age=feed_period_min / 2),
-            url_shortener=self._url_shortener,
-            publishers=self._publishers,
-        )
-        log.debug(f"Feed reader for feed {feed_name} of {channel} has initialized and is waiting to be notified of channel join.")
-
         query_time = time.monotonic() - (feed_period_avg / 2)  # Delays first read by half of feed period.
-        self.CHANNEL_JOIN_EVENTS[channel].wait()
-        self.CHANNEL_JOIN_EVENTS[instance["alerts_channel"]].wait()
+        self.CHANNEL_JOIN_EVENTS[channel.casefold()].wait()
+        self.CHANNEL_JOIN_EVENTS[instance["alerts_channel"].casefold()].wait()
         log.debug(f"Feed reader for feed {feed_name} of {channel} has started.")
+        group_barrier = self.FEED_GROUP_BARRIERS.get(feed_config.get("group"))
+        feed_reader = None
         while self._active:
-            feed_period = random.uniform(feed_period_min, feed_period_max)
-            query_time = max(time.monotonic(), query_time + feed_period)  # "max" is used in case of wait using "put".
-            sleep_time = max(0.0, query_time - time.monotonic())
-            if sleep_time != 0:
-                log.debug(f"Will wait {timedelta_desc(sleep_time)} to read feed {feed_name} of {channel}.")
-                sleep_long(sleep_time)
+            if not self._run_once:
+                feed_period = random.uniform(feed_period_min, feed_period_max)
+                query_time = max(time.monotonic(), query_time + feed_period)  # "max" is used in case of wait using "put".
+                sleep_time = max(0.0, query_time - time.monotonic())
+                if sleep_time != 0:
+                    log.debug(f"Will wait {timedelta_desc(sleep_time)} to read feed {feed_name} of {channel}.")
+                    sleep_long(sleep_time)
 
             try:
                 # Read feed
-                log.debug(f"Retrieving feed {feed_name} of {channel}.")
-                feed = feed_reader.read()
-                log.info(f"Retrieved in {feed.read_time_used:.1f}s the {feed} with {len(feed.entries):,} approved entries via {feed.read_approach}.")
-
-                # Wait for other feeds in group
-                if feed_config.get("group"):
-                    feed_group = feed_config["group"]
-                    group_barrier = Bot.FEED_GROUP_BARRIERS[feed_group]
-                    num_other = group_barrier.parties - 1
-                    num_pending = num_other - group_barrier.n_waiting
-                    if num_pending > 0:  # This is not thread-safe but that's okay for logging.
-                        log.debug(f"Will wait for {num_pending} of {num_other} other feeds in group {feed_group} to also be read before queuing {feed}.")
-                    group_barrier.wait()
-                    log.debug(f"Finished waiting for other feeds in group {feed_group} to also be read before queuing {feed}.")
+                read_succeeded = False
+                try:
+                    if feed_reader is None:
+                        feed_reader = FeedReader(
+                            channel=channel,
+                            name=feed_name,
+                            irc=self._irc,
+                            db=self._db,
+                            url_reader=URLReader(max_cache_age=0 if self._run_once else feed_period_min / 2),
+                            url_shortener=self._url_shortener,
+                            publishers=self._publishers,
+                        )
+                    log.debug(f"Retrieving feed {feed_name} of {channel}.")
+                    feed = feed_reader.read()
+                    read_succeeded = True
+                    log.info(f"Retrieved in {feed.read_time_used:.1f}s the {feed} with {len(feed.entries):,} approved entries via {feed.read_approach}.")
+                finally:
+                    # In a single pass, a failed reader must also release the other readers in its group.
+                    if group_barrier and (self._run_once or read_succeeded):
+                        group_barrier.wait()
 
                 # Queue feed
                 # FIXME: This doesn't work correctly when `feed_reader.min_channel_idle_time == 0`.
@@ -300,6 +315,10 @@ class Bot:
                     channel_queue.put(feed)
                 log.debug(f"Queued {feed}.")
             except Exception as exc:  # pylint: disable=broad-except
+                if self._run_once:
+                    log.exception(f"Failed while reading or processing feed {feed_name} of {channel}.")
+                    self._pass_results.put(1)
+                    return
                 num_consecutive_failures += 1
                 msg = "Failed"
                 if num_consecutive_failures > 1:
@@ -316,7 +335,7 @@ class Bot:
                 else:
                     log.error(msg)  # Not logging as exception.
             else:
-                if instance.get("once"):
+                if self._run_once or instance.get("once"):
                     log.warning(f"Discontinuing reader for {feed}.")
                     return
                 del feed
@@ -330,7 +349,13 @@ class Bot:
 
         config.runtime.alert = alerter
 
-    def _setup_channels(self) -> None:  # pylint: disable=too-many-locals
+    def _finish_pass(self, num_feeds: int) -> None:
+        exit_code = 0
+        for _ in range(num_feeds):
+            exit_code |= self._pass_results.get()
+        self.EXITCODE_QUEUE.put(exit_code)
+
+    def _setup_channels(self) -> List[threading.Thread]:  # pylint: disable=too-many-locals
         instance = config.INSTANCE
         channels = instance["feeds"]
         channels_str = ", ".join(channels)
@@ -339,15 +364,16 @@ class Bot:
         num_urls = 0
         num_reads_daily = 0
         barriers_parties: Dict[str, int] = {}
+        workers: List[threading.Thread] = []
         for channel, channel_config in channels.items():
             log.debug("Setting up threads and queue for %s.", channel)
             num_channel_feeds = len(channel_config)
             self.CHANNEL_BUSY_LOCKS[channel] = threading.Lock()
-            self.CHANNEL_JOIN_EVENTS[channel] = threading.Event()
+            self.CHANNEL_JOIN_EVENTS[channel.casefold()] = threading.Event()
             self.CHANNEL_QUEUES[channel] = queue.Queue(maxsize=num_channel_feeds * 2)
-            threading.Thread(target=self._msg_channel, name=f"ChannelMessenger-{channel}", args=(channel,)).start()
+            workers.append(threading.Thread(target=self._msg_channel, name=f"ChannelMessenger-{channel}", args=(channel,), daemon=self._run_once))
             for feed, feed_config in channel_config.items():
-                threading.Thread(target=self._read_feed, name=f"FeedReader-{channel}-{feed}", args=(channel, feed)).start()
+                workers.append(threading.Thread(target=self._read_feed, name=f"FeedReader-{channel}-{feed}", args=(channel, feed), daemon=self._run_once))
                 num_feed_urls = len(ensure_list(feed_config["url"]))
                 num_urls += num_feed_urls
                 feed_period = max(config.PERIOD_HOURS_MIN, feed_config.get("period", config.PERIOD_HOURS_DEFAULT))
@@ -360,6 +386,8 @@ class Bot:
             log.debug("Finished setting up threads and queue for %s and its %s feeds with %s currently active threads.", channel, num_channel_feeds, threading.active_count())
         for barrier, parties in barriers_parties.items():
             self.FEED_GROUP_BARRIERS[barrier] = threading.Barrier(parties)
+        if self._run_once:
+            workers.append(threading.Thread(target=self._finish_pass, name="PassMonitor", args=(num_feeds_setup,), daemon=True))
 
         # Log counts
         log.info(
@@ -375,6 +403,7 @@ class Bot:
             avg_read_period = timedelta_desc(datetime.timedelta(days=1) / num_reads_daily)
             read_period_msg += f" That's once every {avg_read_period} on an average."
         log.info(read_period_msg)
+        return workers
 
 
 # Refs: https://tools.ietf.org/html/rfc1459 https://modern.ircdocs.horse
@@ -455,8 +484,8 @@ def _handle_join(irc: miniirc.IRC, hostmask: Tuple[str, str, str], args: List[st
         return
 
     # Update channel last message time
-    Bot.CHANNEL_JOIN_EVENTS[channel].set()
-    Bot.CHANNEL_LAST_INCOMING_MSG_TIMES[channel] = msg_time = time.monotonic()
+    Bot.CHANNEL_LAST_INCOMING_MSG_TIMES[channel.casefold()] = msg_time = time.monotonic()
+    Bot.CHANNEL_JOIN_EVENTS[channel.casefold()].set()
     log.debug(f"Set the last incoming message time for {channel} to {msg_time}.")
 
 
@@ -526,7 +555,7 @@ def _handle_privmsg(irc: miniirc.IRC, hostmask: Tuple[str, str, str], args: List
 
     # Update channel last message time
     if is_channel_msg:
-        Bot.CHANNEL_LAST_INCOMING_MSG_TIMES[channel] = msg_time = time.monotonic()
+        Bot.CHANNEL_LAST_INCOMING_MSG_TIMES[args[0].casefold()] = msg_time = time.monotonic()
         log.debug("Updated the last incoming message time for %s to %s.", channel, msg_time)
 
     # Execute if command

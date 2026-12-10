@@ -4,6 +4,7 @@ import collections
 import json
 import logging
 from pathlib import Path
+from typing import Optional
 
 from ruamel.yaml import YAML
 
@@ -15,12 +16,16 @@ from ircrssfeedbot.util.tracemalloc import TraceMalloc
 log = logging.getLogger(__name__)
 
 
-def load_instance_config(log_details: bool = True) -> None:  # pylint: disable=too-many-locals
-    """Read and load the instance configuration."""
-    # Read args
+def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog=config.PACKAGE_NAME, description="IRC RSS feed posting bot")
-    parser.add_argument("--config-path", required=True, help="Configuration file path, e.g. /some/dir/config.yaml")
-    instance_config_path = Path(parser.parse_args().config_path)
+    parser.add_argument("--config-path", required=True, type=Path, help="Configuration file path, e.g. /some/dir/config.yaml")
+    parser.add_argument("--once", action="store_true", help="Read and post each feed once after joining IRC, then exit")
+    return parser.parse_args()
+
+
+def load_instance_config(log_details: bool = True, *, config_path: Optional[Path] = None) -> None:  # pylint: disable=too-many-locals
+    """Read and load the instance configuration."""
+    instance_config_path = config_path if config_path is not None else _parse_args().config_path
 
     # Read instance config
     log.debug("Reading instance configuration file %s", instance_config_path)
@@ -96,5 +101,6 @@ def load_instance_config(log_details: bool = True) -> None:  # pylint: disable=t
 
 def main() -> None:
     """Start the bot."""
-    load_instance_config()
-    Bot()
+    args = _parse_args()
+    load_instance_config(log_details=not args.once, config_path=args.config_path)
+    Bot(run_once=args.once)
